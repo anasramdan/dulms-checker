@@ -46,19 +46,27 @@ FORCE_SEND = os.environ.get("FORCE_SEND", "false").lower() == "true"
 BASE = "https://dulms.deltauniv.edu.eg"
 STATE_FILE = "state.json"
 FAIL_ALERT_AFTER = 3        # يبعتلك تنبيه خطأ بعد 3 فشلات متتالية بس
-STATE_VERSION = 2           # نسخة التشفير: اتغيرت لما انتقلنا من واتساب لتليجرام
+STATE_VERSION = 3           # نسخة التشفير: اتغيرت لما ضفنا صفحات الملفات والنتيجة
+OPEN_NOTICE = 2 * 3600      # واجب لسه مفتحش: تنبيه واحد قبل الفتح بساعتين، من غير كلام عن التسليم
 PDF_EVERY_DAYS = 7          # تقرير الـ PDF مرة واحدة في الأسبوع
 MAX_ITEM_MSGS = 40          # أقصى عدد رسايل "عنصر جديد" في الفحص الواحد
-MAX_REMINDER_MSGS = 20      # أقصى عدد رسايل تذكير مواعيد في الفحص الواحد
-# تنبيهات المواعيد: بتتبعت قبل القفل بـ يوم، وبعدين ساعتين، وبعدين ساعة
-# (لكل كويز وواجب لسه ماعملتوش، وكل تنبيه بيتبعت مرة واحدة بس)
-REMINDER_WINDOWS = [
-    ("d1", 24 * 3600, "يوم"),
-    ("h2", 2 * 3600, "ساعتين"),
-    ("h1", 3600, "ساعة"),
+MAX_REMINDER_MSGS = 30      # أقصى عدد رسايل تذكير مواعيد في الفحص الواحد (رسالة واحدة لكل عنصر في الفحص)
+# سلم التذكيرات: قبل الموعد بيوم، وبعدين 12 ساعة، وبعدين كل ما الوقت يقل للنص.
+# بيشتغل للواجب على وقت القفل، وللكويز على وقت الفتح، وكمان على وقت القفل
+# لو الكويز فتح وانت لسه مادخلتوش. آخر درجة قبل الموعد بـ 10 دقايق، وبعدها مفيش رسايل.
+REMINDER_LADDER = [
+    24 * 3600,      # يوم
+    12 * 3600,      # 12 ساعة
+    6 * 3600,       # 6 ساعات
+    3 * 3600,       # 3 ساعات
+    90 * 60,        # ساعة ونص
+    45 * 60,        # 45 دقيقة
+    20 * 60,        # 20 دقيقة
+    10 * 60,        # 10 دقايق (آخر درجة)
 ]
-NAG_INTERVAL = 600          # في آخر ساعة قبل قفل الواجب: زنّ كل 10 دقايق لحد ما يتسلّم
-QUIZ_LAST_CALL = 300        # تنبيه أخير للكويز قبل الموعد بـ 5 دقايق
+# الكويز اللي فتح وانت لسه مادخلتوش: تلات تذكيرات بس قبل القفل (مش السلم كله)،
+# علشان ميبقاش في زن كتير على كويز انت شايفه ومش داخله
+QUIZ_CLOSING_LADDER = [45 * 60, 20 * 60, 10 * 60]
 
 
 def scrub(text):
@@ -168,20 +176,25 @@ def diff(old_hashed, new_plain):
 
 
 # ================= الوقت المتبقي =================
-# ملحوظة مهمة: البيانات اللي بنسحبها من DULMS فيها خانة نص واحدة بس للموعد
-# (زي "Due: 30/11/2026 11:59 PM" مثلاً). مفيش حقول منفصلة لتاريخ الفتح أو القفل.
-# الكود بيحاول يفهم الخانة دي: لو لقى فيها تاريخ يفهمه بيحسب الوقت المتبقي،
-# ولو مفيش بيبعت الرسالة من غير سطر الوقت خالص (مش بيخترع مواعيد).
+# ملحوظة مهمة: DULMS بيعرض الموعد في خانة نص واحدة، بشكل من تلاتة:
+#   "Will be opened at: <StartDate>"     (لسه مفتحش)
+#   "Will be closed after: <RemainingTime>"  (مفتوح)
+#   "Closed at: <EndDate>"                (قفل)
+# الكود بيحاول يفهم النص ده: لو لقى تاريخ أو وقت متبقي يفهمه بيحسب الوقت،
+# ولو مش فاهمه بيبعت الرسالة من غير سطر الوقت خالص (مش بيخترع مواعيد).
 DATE_RE = re.compile(
     r"(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})"
-    r"(\s+\d{1,2}:\d{2}(\s*(AM|PM|am|pm))?)?"
+    r"(?:[ T]+\d{1,2}:\d{2}(?::\d{2})?(\s*(?:AM|PM|am|pm))?)?"
 )
 
 DATE_FORMATS = [
     "%Y-%m-%d %H:%M", "%Y-%m-%d %I:%M %p", "%Y-%m-%d %I:%M%p",
+    "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S",
     "%d/%m/%Y %H:%M", "%d/%m/%Y %I:%M %p", "%d/%m/%Y %I:%M%p",
+    "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %I:%M:%S %p", "%d/%m/%Y %I:%M:%S%p",
     "%m/%d/%Y %I:%M %p", "%m/%d/%Y %H:%M",
-    "%d-%m-%Y %H:%M", "%d-%m-%Y %I:%M %p",
+    "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %I:%M:%S %p",
+    "%d-%m-%Y %H:%M", "%d-%m-%Y %I:%M %p", "%d-%m-%Y %H:%M:%S",
     "%d %b %Y %I:%M %p", "%d %B %Y %I:%M %p", "%d %b %Y", "%d %B %Y",
     "%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y",
 ]
@@ -194,6 +207,8 @@ REL_RE = re.compile(
 LONG_DATE_RE = re.compile(
     r"([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})(?:\s+at)?\s+(\d{1,2}:\d{2}\s*(?:AM|PM|am|pm)?)"
 )
+# لو الموقع رجّع الوقت المتبقي كـ TimeSpan (زي "0.23:45:12" أو "23:45:12")
+TIMESPAN_RE = re.compile(r"after\s*:?\s*(?:(\d+)\.)?(\d{1,2}):(\d{2})(?::(\d{2}))?")
 
 
 def parse_relative(text):
@@ -201,15 +216,22 @@ def parse_relative(text):
     if not text:
         return None
     m = REL_RE.search(text)
-    if not m or not any(m.groups()):
-        return None
-    d, h, mi = (int(x) if x else 0 for x in m.groups())
-    return d * 86400 + h * 3600 + mi * 60
+    if m and any(m.groups()):
+        d, h, mi = (int(x) if x else 0 for x in m.groups())
+        return d * 86400 + h * 3600 + mi * 60
+    m = TIMESPAN_RE.search(text)
+    if m:
+        d = int(m.group(1)) if m.group(1) else 0
+        s = int(m.group(4)) if m.group(4) else 0
+        return d * 86400 + int(m.group(2)) * 3600 + int(m.group(3)) * 60 + s
+    return None
 
 
 def rel_precision(text):
     """الموقع بيقرّب لتحت: لو كتب ساعات بس الدقة ساعة، ولو كتب دقايق الدقة دقيقة"""
-    return 60 if re.search(r"min", text or "", re.I) else 3600
+    if re.search(r"min", text or "", re.I) or TIMESPAN_RE.search(text or ""):
+        return 60
+    return 3600
 
 
 def parse_due(text, now=None):
@@ -241,12 +263,14 @@ def parse_due(text, now=None):
     return None
 
 
-def anchored_due(text, reminders_state, hk, now):
-    """للوقت النسبي: بنثبّت الموعد في الـ state وبنضيّق التقدير كل فحص، علشان
-    تنبيهات الساعة و 5 دقايق تفضل دقيقة مع إن الموقع بيكتب ساعات بس."""
+def anchored_window(text, reminders_state, hk, now):
+    """بيرجع (أبكر موعد ممكن، أبعد موعد ممكن)، أو None لو النص مش مفهوم.
+    للوقت النسبي: بنثبّت الموعد في الـ state وبنضيّق التقدير كل فحص، علشان
+    الدرجات الأخيرة (20 و 10 دقايق) تفضل مظبوطة مع إن الموقع بيكتب ساعات بس."""
     rel = parse_relative(text)
     if rel is None:
-        return parse_due(text, now)
+        dt = parse_due(text, now)
+        return (dt, dt) if dt else None
     prec = rel_precision(text)
     t = now.timestamp()
     lo, hi = t + rel, t + rel + prec
@@ -259,7 +283,7 @@ def anchored_due(text, reminders_state, hk, now):
             lo, hi = nlo, nhi
         # لو التقديرين مش متوافقين (الموعد اتغيّر) نبدأ من جديد
     reminders_state[ak] = [lo, hi]
-    return datetime.fromtimestamp(lo, CAIRO)
+    return datetime.fromtimestamp(lo, CAIRO), datetime.fromtimestamp(hi, CAIRO)
 
 
 def _unit(n, one, two, many):
@@ -285,6 +309,8 @@ def fmt_remaining(dt, now):
         parts.append(_unit(days, "يوم", "يومين", "أيام"))
     if hours and len(parts) < 2:
         parts.append(_unit(hours, "ساعة", "ساعتين", "ساعات"))
+    if hours and not days and minutes:
+        parts.append(_unit(minutes, "دقيقة", "دقيقتين", "دقايق"))
     if not parts:
         parts.append(_unit(minutes, "دقيقة", "دقيقتين", "دقايق") if minutes else "أقل من دقيقة")
     text = " و ".join(parts[:2])
@@ -387,99 +413,123 @@ def render_pdfs(sections):
     return out
 
 
-# ================= تذكير المواعيد القريبة =================
-def is_done(status, grade):
-    """بيقرر لو الكويز/الواجب اتعمل فعلاً، علشان التذكير يتبعت بس للي لسه ماعملتوش"""
-    t = (status or "").lower()
+# ================= حالة العنصر =================
+# الموقع بيعرض الحالة في نص واحد: "Will be opened at: <StartDate>" (لسه مفتحش)،
+# "Will be closed after: <RemainingTime>" (مفتوح)، "Closed at: <EndDate>" (قفل)،
+# وفي خانة الحالة: "Not Submitted" / "In progress" / "Submitted".
+def opens_later(row):
+    """الموعد ده موعد فتح (Will be opened at) مش موعد قفل"""
+    return bool(re.search(r"will\s+be\s+opened|opens?\s+(at|in|after)", row[2] or "", re.I))
+
+
+def is_closed(row):
+    """الكويز/الواجب قفل خلاص (الموقع كاتب Closed at في أول الخانة)"""
+    return bool(re.match(r"\s*closed", row[2] or "", re.I))
+
+
+def item_status(row):
+    """حالة التسليم من خانة الحالة: not_submitted / in_progress / submitted"""
+    t = (row[1] or "").lower()
+    if "in progress" in t:
+        return "in_progress"
     if any(w in t for w in ["not submitted", "not attempted", "no attempt", "missing", "لم"]):
-        return False
+        return "not_submitted"
     if any(w in t for w in ["submitted", "attempted", "finished", "completed", "done", "تم"]):
-        return True
-    g = (grade or "").strip().lower()
-    if g and g not in ("--", "-", "not graded"):
-        return True    # ليه درجة حقيقية يبقى اتعمل خلاص
-    return False       # مفيش دليل إنه اتعمل: نفترض إنه لسه ونفكّرك
+        return "submitted"
+    g = (row[3] or "").strip().lower()
+    if g and g not in ("--", "-") and "not graded" not in g:
+        return "submitted"    # ليه درجة حقيقية يبقى اتعمل خلاص
+    return "not_submitted"   # مفيش دليل إنه اتعمل: نفترض إنه لسه ونفكّرك
 
 
-def reminder_msg(kind, course, row, label, dt, now):
-    """رسالة تذكير بموعد قريب"""
+def reminder_msg(kind, course, row, dt, now):
+    """رسالة تذكير بموعد قريب: بتختلف حسب حالة العنصر (لسه مفتحش / مفتوح / فيه محاولة)"""
     icon = "📝" if kind == "كويز" else "📚"
-    word = "موعد" if kind == "كويز" else "قفل"
-    lines = [f"⏰ فاضل {label} على {word} {kind} في مادة {course}", f"{icon} {row[0]}"]
+    if opens_later(row):
+        # لسه مفتحش: كلام عن الفتح بس، من غير أي كلام عن التسليم
+        lines = [f"🔔 {kind} في مادة {course} هيفتح قريب", f"{icon} {row[0]}"]
+        if row[2]:
+            lines.append(f"الموعد: {row[2]}")
+        lines.append(f"⏳ هيفتح بعد {fmt_remaining(dt, now).replace('باقي ', '', 1)}")
+        return "\n".join(lines)
+    lines = [f"⏰ {kind} في مادة {course} هيقفل قريب", f"{icon} {row[0]}"]
     if row[2]:
         lines.append(f"الموعد: {row[2]}")
-    lines.append(f"⏳ {fmt_remaining(dt, now)}")
-    lines.append("⚠️ لسه ماعملتوش، متنساش")
-    return "\n".join(lines)
-
-
-def nag_msg(course, row, dt, now):
-    """رسالة الزن في آخر ساعة قبل قفل الواجب"""
-    lines = [f"🚨 الواجب في مادة {course} لسه ماتسلّمش!", f"📚 {row[0]}"]
-    if row[2]:
-        lines.append(f"الموعد: {row[2]}")
-    lines.append(f"⏳ {fmt_remaining(dt, now)} وهيقفل")
-    lines.append("سلّمه دلوقتي وهبطّل زن 🙏")
+    lines.append(f"⏳ {fmt_remaining(dt, now)} على القفل")
+    if item_status(row) == "in_progress":
+        lines.append("📌 عندك محاولة شغالة، سلّمها قبل ما يقفل")
+    elif kind == "كويز":
+        lines.append("📌 لسه مادخلتوش، ادخل قبل ما يقفل")
+    else:
+        lines.append("⚠️ لسه ماعملتوش، متنساش")
     return "\n".join(lines)
 
 
 def due_reminder(section, key, kind, course, row, reminders_state, now):
     """بيقرر لو العنصر ده محتاج تذكير دلوقتي، وبيسجّل اللي اتبعت علشان ميتكررش.
     بيرجع قائمة رسايل (ممكن تكون فاضية)."""
-    hk = _h(f"{section} | {key}")
-    dt = anchored_due(row[2], reminders_state, hk, now)
-    if not dt:
+    if is_closed(row):
+        return []    # قفل خلاص: مفيش تذكير ولا تحذير
+    status = item_status(row)
+    if status == "submitted":
+        return []    # اتسلّم: مفيش أي تذكير
+    not_open = opens_later(row)
+    # الكويز اللي بدأ وانت دخلته: مفيش أي رسالة عنه بعد كده
+    if kind == "كويز" and not not_open and status == "in_progress":
+        return []
+    # مرحلة "هيفتح" ليها سجل منفصل، علشان السلم يبدأ من أول لما يفتح
+    hk = _h(f"{section} | {key}" + (" | open" if not_open else ""))
+    win = anchored_window(row[2], reminders_state, hk, now)
+    if not win:
         return []    # التاريخ مش مفهوم: منقدرش نحسب موعد، فمنبعتش تذكير
+    dt_lo, dt_hi = win
     sent = list(reminders_state.get(hk, []))
-    remaining = (dt - now).total_seconds()
-    if remaining <= 0:
+    # بنحسب بأبكر موعد ممكن، علشان التذكير مايتأخرش لو الموقع قرّب لتحت
+    remaining = (dt_lo - now).total_seconds()
+    if remaining < 0:
         # الموعد فات: سجّل إنه خلص علشان منفكّركش فيه تاني
         if "x" not in sent:
             reminders_state[hk] = sent + ["x"]
         return []
-    if is_done(row[1], row[3]):
+    # بنعرض الوقت من نص المدة اللي بين الأبكر والأبعد، علشان الرقم يبقى أقرب للحقيقة
+    dt = dt_lo + (dt_hi - dt_lo) / 2
+
+    if not_open and kind == "واجب":
+        # واجب لسه مفتحش: تنبيه واحد بس قبل الفتح، ومفيش تحذير تسليم
+        if remaining <= OPEN_NOTICE and "o" not in sent:
+            reminders_state[hk] = sent + ["o"]
+            return [reminder_msg(kind, course, row, dt, now)]
+        reminders_state[hk] = sent
         return []
 
-    msgs = []
-    # 1) التنبيهات الأساسية: يوم / ساعتين / ساعة (كل واحدة مرة بس)
+    # سلم التذكيرات: يوم، 12 ساعة، وبعدين كل ما الوقت يقل للنص
+    ladder = QUIZ_CLOSING_LADDER if (kind == "كويز" and not not_open) else REMINDER_LADDER
     idx = None
-    for i, (_, window, _) in enumerate(REMINDER_WINDOWS):
+    for i, window in enumerate(ladder):
         if remaining <= window:
             idx = i
-    if idx is not None:
-        marker, _, label = REMINDER_WINDOWS[idx]
-        if marker not in sent:
-            msgs.append(reminder_msg(kind, course, row, label, dt, now))
-            # سجّل كل النوافذ اللي عدّت لحد هنا علشان منبعتش تذكير قديم بعدين
-            sent = sorted(set(sent) | {m for m, _, _ in REMINDER_WINDOWS[: idx + 1]})
-            if kind == "واجب" and marker == "h1":
-                sent.append(f"nag@{int(now.timestamp())}")   # تنبيه الساعة بيحسب كأول زنّة
-
-    # 2) الزن في آخر ساعة للواجب: كل شوية لحد ما يتسلّم فعلاً
-    if kind == "واجب" and remaining <= 3600:
-        last_nag = 0
-        for m in sent:
-            if m.startswith("nag@"):
-                try:
-                    last_nag = max(last_nag, int(m[4:]))
-                except ValueError:
-                    pass
-        if now.timestamp() - last_nag >= NAG_INTERVAL:
-            if not msgs:   # لو لسه باعث تنبيه الساعة في نفس الفحص، متزنّش تاني في نفس اللحظة
-                msgs.append(nag_msg(course, row, dt, now))
-            sent = [m for m in sent if not m.startswith("nag@")]
-            sent.append(f"nag@{int(now.timestamp())}")
-
-    # 3) الكويز: تنبيه أخير قبل الموعد بـ 5 دقايق
-    if kind == "كويز" and remaining <= QUIZ_LAST_CALL and "m5" not in sent:
-        msgs.append(reminder_msg(kind, course, row, "5 دقايق", dt, now))
-        sent.append("m5")
-
-    reminders_state[hk] = sent
-    return msgs
+    if idx is None:
+        return []    # لسه بعيد عن أول درجة
+    if f"t{idx}" in sent:
+        return []    # الدرجة دي اتبعتت خلاص
+    # بنسجّل كل الدرجات اللي عدّت لحد هنا، علشان لو البوت اتأخر يبعت درجة واحدة بس
+    reminders_state[hk] = sorted(set(sent) | {f"t{j}" for j in range(idx + 1)})
+    return [reminder_msg(kind, course, row, dt, now)]
 
 
 # ================= رسايل العناصر الجديدة =================
+def due_line(row):
+    """سطر الوقت في رسالة عنصر جديد، بكلام مطابق لحالته (فتح / قفل / قفل خلاص)"""
+    dt = parse_due(row[2])
+    if not dt:
+        return ""
+    if opens_later(row):
+        return f"⏳ هيفتح بعد {fmt_remaining(dt, now_cairo()).replace('باقي ', '', 1)}"
+    if is_closed(row):
+        return ""          # قفل خلاص: مفيش عدّاد
+    return f"⏳ {fmt_remaining(dt, now_cairo())} على القفل"
+
+
 def quiz_msg(course, row):
     """رسالة كويز جديد: الاسم والحالة والموعد، والوقت المتبقي لو التاريخ اتفهم"""
     lines = [f"🆕 كويز جديد في مادة {course}", f"📝 {row[0]}"]
@@ -487,11 +537,13 @@ def quiz_msg(course, row):
         lines.append(f"الحالة: {row[1]}")
     if row[2]:
         lines.append(f"الموعد: {row[2]}")
-    dt = parse_due(row[2])
-    if dt:
-        lines.append(f"⏳ {fmt_remaining(dt, now_cairo())}")
+    line = due_line(row)
+    if line:
+        lines.append(line)
     if row[3] and row[3] != "--":
         lines.append(f"الدرجة: {row[3]}")
+    if item_status(row) == "in_progress":
+        lines.append("📌 عندك محاولة شغالة، كمّلها وسلّمها")
     return "\n".join(lines)
 
 
@@ -502,11 +554,12 @@ def assignment_msg(course, row):
         lines.append(f"الحالة: {row[1]}")
     if row[2]:
         lines.append(f"الموعد: {row[2]}")
-    dt = parse_due(row[2])
-    if dt:
-        lines.append(f"⏳ {fmt_remaining(dt, now_cairo())} على الموعد")
-    if row[3] and row[3] not in ("--", "Not Graded"):
-        lines.append(f"التقييم: {row[3]}")
+    line = due_line(row)
+    if line:
+        lines.append(line)
+    g = (row[3] or "").strip()
+    if g and g != "--" and "not graded" not in g.lower():
+        lines.append(f"التقييم: {g}")
     return "\n".join(lines)
 
 
@@ -514,6 +567,28 @@ def grade_msg(course, row):
     """رسالة تقييم/درجة جديدة"""
     lines = [f"🆕 تقييم جديد في مادة {course}", f"📊 {row[0]} - {row[1]}",
              f"درجتك: {row[2] or '--'} من {row[3] or '--'} ({row[4] or '--'})"]
+    return "\n".join(lines)
+
+
+def files_msg(course, row):
+    """رسالة ملف جديد في صفحة الملفات والمواد"""
+    lines = [f"🆕 ملف جديد في مادة {course}", f"📄 {row[0]}"]
+    if row[1]:
+        lines.append(f"الأسبوع: {row[1]}")
+    if row[2]:
+        lines.append(f"النوع: {row[2]}")
+    if row[3]:
+        lines.append(f"الحجم: {row[3]}")
+    return "\n".join(lines)
+
+
+def result_msg(course, row):
+    """رسالة نتيجة/تقدير جديد في صفحة النتيجة العامة"""
+    lines = ["🆕 نتيجة جديدة في DULMS", f"📘 {row[0]} - {row[1]}"]
+    if row[2]:
+        lines.append(f"🎓 التقدير: {row[2]}")
+    if course:
+        lines.append(f"📅 {course}")
     return "\n".join(lines)
 
 
@@ -567,6 +642,93 @@ def items_js(item_sel, item_name_sel, default_name, default_grade, date_sel):
 }}"""
 
 
+# الصفحات الجديدة (الملفات والمواد، النتيجة العامة) بتتملى بالـ AJAX،
+# فبدل ما نقرا الشكل النهائي بننده نفس الـ endpoint اللي الصفحة نفسها بتناديه،
+# من داخل المتصفح المسجّل دخول (نفس الكوكيز)، وبنجيب الداتا الخام.
+FETCH_JS = """async (args) => {
+    try {
+        const r = await fetch(args.url, {
+            method: args.method,
+            credentials: 'same-origin',
+            headers: {'X-Requested-With': 'XMLHttpRequest',
+                      'Content-Type': 'application/json; charset=utf-8'}
+        });
+        if (!r.ok) return {error: 'HTTP ' + r.status};
+        const t = await r.text();
+        if (!t) return {error: 'empty'};
+        try { return {data: JSON.parse(t)}; }
+        catch (e) { return {error: 'not json'}; }
+    } catch (e) { return {error: String(e)}; }
+}"""
+
+
+def fetch_json(page, url, method="GET"):
+    """بينده endpoint من جوه الصفحة المسجّلة. بيرجع list أو None لو فشل"""
+    try:
+        res = page.evaluate(FETCH_JS, {"url": url, "method": method})
+    except Exception as e:
+        print(f"[!] {url}: {e}")
+        return None
+    if not isinstance(res, dict) or "data" not in res:
+        print(f"[!] {url} فشل: {res}")
+        return None
+    data = res["data"]
+    if not isinstance(data, list):
+        print(f"[!] {url} رجع شكل غير متوقع: {str(data)[:120]}")
+        return None
+    return data
+
+
+def files_from_json(data):
+    """/ELearning/GetStudentElearningCourses: كل صف = ملف جوه مادة/أسبوع/نوع"""
+    by_course, order = {}, []
+    for d in data:
+        if not isinstance(d, dict) or d.get("FileId") is None:
+            continue
+        fname = str(d.get("FileName") or "").strip()
+        if not fname:
+            continue
+        cname = " - ".join(str(x) for x in (d.get("Code"), d.get("Name")) if x) or "مادة غير معروفة"
+        week = d.get("WeekNumber")
+        row = [
+            fname,
+            str(week) if week is not None else "",
+            str(d.get("NameEn") or "").strip(),
+            str(d.get("FileSize") or "").strip(),
+            str(d.get("FileExtension") or "").strip(),
+        ]
+        if cname not in by_course:
+            by_course[cname] = []
+            order.append(cname)
+        by_course[cname].append(row)
+    return [{"courseName": c, "rows": by_course[c]} for c in order]
+
+
+def results_from_json(data):
+    """/FinalResult/StudentResult: نتيجة المواد في الفصل الحالي"""
+    if not data:
+        return []
+    first = data[0] if isinstance(data[0], dict) else {}
+    if str(first.get("Code")) == "-1":
+        # النتيجة محجوبة (مثلاً مستحقات أو استبيان): مش نتايج، فمنسجلهاش
+        print(f"[!] النتيجة محجوبة: {str(first.get('Name'))[:100]}")
+        return []
+    by_sem, order = {}, []
+    for d in data:
+        if not isinstance(d, dict):
+            continue
+        code = str(d.get("Code") or "").strip()
+        name = str(d.get("Name") or "").strip()
+        if not code and not name:
+            continue
+        sem = str(d.get("Semester") or "").strip() or "النتيجة"
+        if sem not in by_sem:
+            by_sem[sem] = []
+            order.append(sem)
+        by_sem[sem].append([code, name, str(d.get("Grade") or "").strip()])
+    return [{"courseName": s, "rows": by_sem[s]} for s in order]
+
+
 def scrape_all():
     sections = {}
     with sync_playwright() as p:
@@ -587,7 +749,7 @@ def scrape_all():
             open_page(page, "/GradeBook/StudentGradeBook", ".grp-item")
             grades = page.evaluate(GRADES_JS)
             sections["grades"] = dict(
-                courses=grades, title="📊 الدرجات", caption="📊 تقرير الدرجات الأسبوعي", pdf="grades_report.pdf",
+                courses=grades, title="📊 الدرجات", caption="📊 تقرير الدرجات الأسبوعي", pdf="grades_report.pdf", report=True,
                 html=build_html("📊 تقرير الدرجات", grades,
                                 ["النوع", "الاسم", "درجتك", "الدرجة الكاملة", "النسبة"],
                                 [None, None, None, None, percent_class], "عدد التقييمات"),
@@ -600,7 +762,7 @@ def scrape_all():
             open_page(page, "/Quizzes/StudentQuizzes", ".quiz-item")
             quizzes = page.evaluate(items_js(".quiz-item", ".quiz-name", "Quiz", "--", ".quiz-status"))
             sections["quizzes"] = dict(
-                courses=quizzes, title="📝 الكويزات", caption="📝 تقرير الكويزات الأسبوعي", pdf="quizzes_report.pdf",
+                courses=quizzes, title="📝 الكويزات", caption="📝 تقرير الكويزات الأسبوعي", pdf="quizzes_report.pdf", report=True,
                 html=build_html("📝 تقرير الكويزات", quizzes,
                                 ["الكويز", "الحالة", "الموعد", "الدرجة"],
                                 [None, status_class, None, None], "عدد الكويزات"),
@@ -613,7 +775,7 @@ def scrape_all():
             open_page(page, "/Assignment/AssignmentStudentList", ".assignment-item")
             assigns = page.evaluate(items_js(".assignment-item", ".assign-name", "Assignment", "Not Graded", ".assign-status"))
             sections["assignments"] = dict(
-                courses=assigns, title="📚 الواجبات", caption="📚 تقرير الواجبات الأسبوعي", pdf="assignments_report.pdf",
+                courses=assigns, title="📚 الواجبات", caption="📚 تقرير الواجبات الأسبوعي", pdf="assignments_report.pdf", report=True,
                 html=build_html("📚 تقرير الواجبات", assigns,
                                 ["الواجب", "الحالة", "الموعد", "التقييم"],
                                 [None, status_class, None, None], "عدد الواجبات"),
@@ -621,6 +783,28 @@ def scrape_all():
                 val_fn=lambda r: f"{r[1] or '--'} | التقييم: {r[3]}",
                 msg_fn=assignment_msg,
             )
+
+            # الملفات والمواد: ملف جديد = رسالة
+            files_data = fetch_json(page, "/ELearning/GetStudentElearningCourses", "GET")
+            if files_data is not None:
+                files = files_from_json(files_data)
+                sections["files"] = dict(
+                    courses=files, title="📁 الملفات والمواد",
+                    key_fn=lambda r: f"{r[0]} | أسبوع {r[1] or '-'} | {r[2] or '-'}",
+                    val_fn=lambda r: f"{r[2]} | {r[3]}",
+                    msg_fn=files_msg,
+                )
+
+            # النتيجة العامة: تقدير جديد = رسالة
+            results_data = fetch_json(page, "/FinalResult/StudentResult", "POST")
+            if results_data is not None:
+                results = results_from_json(results_data)
+                sections["results"] = dict(
+                    courses=results, title="🎓 النتيجة العامة",
+                    key_fn=lambda r: f"{r[0]} - {r[1]}",
+                    val_fn=lambda r: r[2] or "--",
+                    msg_fn=result_msg,
+                )
         finally:
             browser.close()
     return sections
@@ -647,8 +831,8 @@ def run():
 
     state = load_state() or {}
     first_run = not any(name in state for name in sections)
-    # التشفير اتغير مع الانتقال لتليجرام: الحالة القديمة مش هتتعرف،
-    # فبنحدّث الأساس بهدوء من غير ما نغرقك برسايل "جديد" لكل حاجة قديمة
+    # نسخة الحالة اتغيرت (ضفنا الملفات والنتيجة): الأساس القديم مش هيتقارن صح،
+    # فبنحدّث الأساس بهدوء من غير رسايل "جديد" لكل حاجة قديمة
     migrated = not first_run and state.get("_v") != STATE_VERSION
     prev_fails = state.get("_fails", 0)
     new_state = dict(state)
@@ -668,6 +852,9 @@ def run():
             print(f"[!] قسم {name} رجع من غير صفوف (الموقع بطيء غالباً)، هتجاهله ومش هغيّر حالته القديمة")
             continue
         plain, rows_by_key = flatten(s["courses"], s["key_fn"], s["val_fn"])
+        # قسم جديد (زي الملفات والنتيجة) ملهوش أساس قديم: أول مرة نشوفه بنسجّل أساس بس
+        # من غير أي رسايل، علشان مايجيش إشعار عن حاجة قديمة
+        known = name in state
         added, changed = diff(state.get(name, {}), plain)
         new_state[name] = {_h(k): _h(v) for k, v in plain.items()}
 
@@ -677,8 +864,8 @@ def run():
             for k, (course, row) in rows_by_key.items():
                 reminder_msgs.extend(due_reminder(name, k, kind, course, row, reminders_state, now))
 
-        if first_run or migrated:
-            continue   # أول تشغيل أو ترقية التشفير: نسجّل الأساس بس
+        if first_run or migrated or not known:
+            continue   # أول تشغيل أو ترقية أو قسم جديد: نسجّل الأساس بس من غير رسايل
         for k in added:
             course, row = rows_by_key[k]
             item_msgs.append(s["msg_fn"](course, row))
@@ -711,7 +898,7 @@ def run():
             text = "🔔 فيه تحديثات في DULMS:\n\n" + "\n\n".join(changed_lines[:40])
             ok = send_text(text) and ok
 
-    # 1ب) تذكيرات المواعيد: قبل القفل بـ يوم وساعتين وساعة، بس للي لسه ماعملتوش
+    # 1ب) تذكيرات المواعيد: يوم، 12 ساعة، وبعدين كل ما الوقت يقل للنص (REMINDER_LADDER)
     for msg in reminder_msgs[:MAX_REMINDER_MSGS]:
         ok = send_text(msg) and ok
     if len(reminder_msgs) > MAX_REMINDER_MSGS:
@@ -721,12 +908,12 @@ def run():
         ok = send_text("👋 أهلاً يا أنس! البوت اشتغل على تليجرام لأول مرة، وسجّل بياناتك الحالية كأساس. "
                        "من النهاردة هبعتلك كل حاجة جديدة في رسالة لوحدها، والتقرير الكامل مرة في الأسبوع.") and ok
     elif migrated:
-        ok = send_text("🔄 البوت اتحدّث واتنقل من واتساب لتليجرام. سجّل بياناتك الحالية من جديد بهدوء "
-                       "من غير ما يزعجك، ومن دلوقتي التنبيهات هتوصلك هنا.") and ok
+        ok = send_text("🔄 البوت اتحدّث. سجّلت اللي عندك دلوقتي كأساس من غير رسايل قديمة، "
+                       "ومن هنا ورايح هيوصلك الجديد بس.") and ok
 
     # 2) تقرير الـ PDF: مرة واحدة في الأسبوع بس (وفي أول تشغيل ولما FORCE_SEND=true)
     if pdf_due or first_run or FORCE_SEND:
-        pdf_sections = [s for s in sections.values() if s["courses"]]
+        pdf_sections = [s for s in sections.values() if s["courses"] and s.get("report")]
         pdfs = render_pdfs(pdf_sections)
         pdf_ok = True
         for path, caption in pdfs:
