@@ -6,6 +6,7 @@ import html
 import hmac
 import hashlib
 import base64
+import threading
 import tempfile
 import mimetypes
 import requests
@@ -144,21 +145,38 @@ def _h(s):
     return hmac.new(TELEGRAM_TOKEN.encode(), s.encode("utf-8"), hashlib.sha256).hexdigest()[:20]
 
 
+STATE_LOCK = threading.RLock()   # بين الحلقة الرئيسية وثريد أوامر تليجرام
+
+
 def load_state():
-    try:
-        with open(STATE_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return None
+    with STATE_LOCK:
+        try:
+            with open(STATE_FILE, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return None
 
 
 def save_state(state):
     # كتابة ذرّية: بنكتب في ملف مؤقت وبعدين نبدله، علشان لو الفحص اتقطع في نص الكتابة
-    # (مثلاً انتهى وقته) الملف الأصلي يفضل سليم ومنضربش الأساس
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=1, sort_keys=True)
-    os.replace(tmp, STATE_FILE)
+    # (مثلاً انتهى وقته) الملف الأصلي يفضل سليم ومنضربش الأساس.
+    # القفل بيمنع الثريدين من الكتابة في نفس الوقت، والـ offset مابيرجعش لورا أبداً
+    # (لو الحلقة الرئيسية حفظت حالة قديمة بعد ما الثريد قدّم الـ offset).
+    with STATE_LOCK:
+        try:
+            with open(STATE_FILE, encoding="utf-8") as f:
+                cur = json.load(f)
+        except Exception:
+            cur = {}
+        a, b = cur.get("_tg_offset"), state.get("_tg_offset")
+        if isinstance(a, int) and isinstance(b, int):
+            state["_tg_offset"] = max(a, b)
+        elif a is not None and b is None:
+            state["_tg_offset"] = a
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=1, sort_keys=True)
+        os.replace(tmp, STATE_FILE)
 
 
 def flatten(courses, key_fn, val_fn):
@@ -1034,7 +1052,7 @@ def send_section_pdf(snap, name):
     if not html:
         send_text("مش عندي بيانات القسم ده من آخر فحص، جرب تاني بعد دقيقة.")
         return
-    for path, caption in render_pdfs([{"html": html, "pdf": f"{name}_report.pdf",
+    for path, caption in render_pdfs([{"html": html, "pdf": f"{name}_ondemand.pdf",
                                        "caption": captions.get(name, "")}]):
         send_pdf(path, caption)
 
@@ -1059,45 +1077,59 @@ def tg_get_updates(offset, wait):
         return []
 
 
-def serve_commands(pass_started):
-    """بيفضل سامع لتليجرام لحد آخر الدقيقة (10 ثواني على الأقل)، وبعدين يرجع للوب"""
-    wait = int(min(55, max(10, 60 - (time.time() - pass_started))))
-    state = load_state() or {}
-    offset = state.get("_tg_offset")
-    snap = decrypt_snapshot(state.get("_snap", "")) or {}
-    deadline = time.time() + wait
-    answered = 0
+def handle_updates(updates, snap):
+    """يرد على دفعة تحديثات من تليجرام. بيرجع آخر offset، أو None لو مفيش تحديثات"""
+    offset = None
+    for u in updates:
+        offset = u.get("update_id", 0) + 1
+        msg = u.get("message") or {}
+        if str((msg.get("chat") or {}).get("id", "")) != str(TELEGRAM_CHAT_ID):
+            continue   # مش صاحب الحساب: مش بنرد
+        text = (msg.get("text") or "").strip()
+        if not text.startswith("/"):
+            continue
+        cmd = text.split()[0].split("@")[0].lower()
+        if cmd not in CMDS:
+            cmd = "/help"
+        if cmd in PDF_CMDS:
+            send_section_pdf(snap, PDF_CMDS[cmd])
+            print(f"[cmd] {cmd} -> pdf")
+        else:
+            replies = answer_command(cmd, snap, now_cairo())
+            for reply in replies:
+                send_text(reply)
+            print(f"[cmd] {cmd} -> {len(replies)}")
+    return offset
+
+
+def command_poller():
+    """ثريد واحد بيمسك getUpdates طول عمر العملية. بيرد من آخر لقطة محفوظة،
+    فالأمر بياخد ثانية حتى لو الفحص شغال في نفس الوقت."""
+    snap, sig = {}, None
     while True:
-        left = int(deadline - time.time())
-        if left < 1:
-            break
-        updates = tg_get_updates(offset, min(left, 50))
-        if not updates:
-            break
-        for u in updates:
-            offset = u.get("update_id", 0) + 1
-            msg = u.get("message") or {}
-            if str((msg.get("chat") or {}).get("id", "")) != str(TELEGRAM_CHAT_ID):
-                continue   # مش صاحب الحساب: مش بنرد
-            text = (msg.get("text") or "").strip()
-            if not text.startswith("/"):
-                continue
-            cmd = text.split()[0].split("@")[0].lower()
-            if cmd not in CMDS:
-                cmd = "/help"
-            if cmd in PDF_CMDS:
-                send_section_pdf(snap, PDF_CMDS[cmd])
-                print(f"[cmd] {cmd} -> pdf")
-            else:
-                replies = answer_command(cmd, snap, now_cairo())
-                for reply in replies:
-                    send_text(reply)
-                print(f"[cmd] {cmd} -> {len(replies)}")
-            answered += 1
-        state["_tg_offset"] = offset
-        save_state(state)
-    if answered:
-        print(f"[cmd] رديت على {answered} أمر")
+        try:
+            state = load_state() or {}
+            offset = state.get("_tg_offset")
+            blob = state.get("_snap", "")
+            if blob != sig:                 # لقطة جديدة بعد كل فحص ناجح
+                snap, sig = decrypt_snapshot(blob) or {}, blob
+            updates = tg_get_updates(offset, 50)
+            if updates:
+                offset = handle_updates(updates, snap)
+                with STATE_LOCK:
+                    st = load_state() or {}
+                    st["_tg_offset"] = offset
+                    save_state(st)
+        except Exception as e:
+            print(f"[!] poller: {scrub(str(e))}")
+            time.sleep(3)
+
+
+def start_command_thread():
+    """بيشغّل ثريد الأوامر (daemon، بيموت مع العملية)"""
+    t = threading.Thread(target=command_poller, name="tg-commands", daemon=True)
+    t.start()
+    return t
 
 
 # ================= المنطق الرئيسي =================
@@ -1114,17 +1146,12 @@ def weekly_pdf_due(state):
 
 
 def run():
-    """بيسحب من الموقع، ينفّذ الفحص، يقفل المتصفح، وبعدين يرد على أوامر تليجرام"""
-    started = time.time()
+    """بيسحب من الموقع، ينفّذ الفحص، ويقفل المتصفح. أوامر تليجرام في ثريد لوحده"""
     sections, download_file, close_browser = scrape_all()
     try:
         _run(sections, download_file, close_browser)
     finally:
         close_browser()
-        try:
-            serve_commands(started)
-        except Exception as e:
-            print(f"[!] أوامر تليجرام: {scrub(str(e))}")
 
 
 def _run(sections, download_file, close_browser):
@@ -1248,6 +1275,7 @@ def handle_failure(msg):
 
 
 if __name__ == "__main__":
+    start_command_thread()
     try:
         run()
     except Exception as e:
