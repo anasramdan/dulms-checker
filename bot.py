@@ -5,6 +5,9 @@ import time
 import html
 import hmac
 import hashlib
+import base64
+import tempfile
+import mimetypes
 import requests
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -42,11 +45,12 @@ TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 CAIRO = ZoneInfo("Africa/Cairo")
 HEADLESS = os.environ.get("HEADLESS", "true").lower() != "false"
 FORCE_SEND = os.environ.get("FORCE_SEND", "false").lower() == "true"
+TG_MAX_UPLOAD = 45 * 1024 * 1024   # أقصى حجم ملف البوت يبعته على تليجرام (الحد 50 ميجا، بنسيب هامش)
 
 BASE = "https://dulms.deltauniv.edu.eg"
 STATE_FILE = "state.json"
 FAIL_ALERT_AFTER = 3        # يبعتلك تنبيه خطأ بعد 3 فشلات متتالية بس
-STATE_VERSION = 3           # نسخة التشفير: اتغيرت لما ضفنا صفحات الملفات والنتيجة
+STATE_VERSION = 4           # نسخة التشفير: اتغيرت لما بقى مفتاح الملف برقمه وبنمنع تكرار نفس الملف
 OPEN_NOTICE = 2 * 3600      # واجب لسه مفتحش: تنبيه واحد قبل الفتح بساعتين، من غير كلام عن التسليم
 PDF_EVERY_DAYS = 7          # تقرير الـ PDF مرة واحدة في الأسبوع
 MAX_ITEM_MSGS = 40          # أقصى عدد رسايل "عنصر جديد" في الفحص الواحد
@@ -113,18 +117,25 @@ def send_text(message):
     return ok
 
 
-def send_pdf(path, caption):
+def send_document(path, caption, filename=None, mime=None):
+    """بيبعت أي ملف على تليجرام (مش PDF بس)، علشان الملف اللي نزل من الموقع يتبعت مع رسالته"""
+    name = filename or os.path.basename(path)
+    mime = mime or mimetypes.guess_type(name)[0] or "application/octet-stream"
     with open(path, "rb") as f:
         r = requests.post(
             f"{TG_API}/sendDocument",
             data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption[:1000]},
-            files={"document": (os.path.basename(path), f, "application/pdf")},
+            files={"document": (name, f, mime)},
             timeout=180,
         )
-    print(f"[TG] {path} -> {r.status_code}")
+    print(f"[TG] {name} -> {r.status_code}")
     if not r.ok:
         print(f"[TG] {scrub(r.text[:200])}")
     return r.ok
+
+
+def send_pdf(path, caption):
+    return send_document(path, caption, mime="application/pdf")
 
 
 # ================= حفظ ومقارنة الحالة (مشفّرة) =================
@@ -156,10 +167,13 @@ def flatten(courses, key_fn, val_fn):
     for c in courses:
         for r in c["rows"]:
             k = f"{c['courseName']} | {key_fn(r)}"
+            v = val_fn(r)
             seen[k] = seen.get(k, 0) + 1
             if seen[k] > 1:
+                if out.get(k) == v:
+                    continue   # نفس العنصر متكرر في الصفحة بنفس المحتوى: بيتبعت مرة واحدة بس
                 k += f" #{seen[k]}"
-            out[k] = val_fn(r)
+            out[k] = v
             rows_by_key[k] = (c["courseName"], r)
     return out, rows_by_key
 
@@ -209,6 +223,10 @@ LONG_DATE_RE = re.compile(
 )
 # لو الموقع رجّع الوقت المتبقي كـ TimeSpan (زي "0.23:45:12" أو "23:45:12")
 TIMESPAN_RE = re.compile(r"after\s*:?\s*(?:(\d+)\.)?(\d{1,2}):(\d{2})(?::(\d{2}))?")
+# تاريخ ISO ومعاه منطقة زمنية صريحة (زي 2026-12-10T23:59:00+03:00 أو ...Z)
+ISO_TZ_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})"
+)
 
 
 def parse_relative(text):
@@ -239,6 +257,17 @@ def parse_due(text, now=None):
     بيرجع None لو ملقاش حاجة يفهمها."""
     if not text:
         return None
+    # لو الموقع بعت التاريخ مع منطقة زمنية صريحة (+03:00 مثلاً أو Z)، بنحترمها.
+    # الكود القديم كان بيرمي الجزء ده ويفترض إن الوقت توقيت القاهرة، فلو الصفحة
+    # بعتت توقيت تاني كان الموعد بيطلع بفرق ساعة.
+    m = ISO_TZ_RE.search(text)
+    if m:
+        try:
+            dt = datetime.fromisoformat(m.group(0).replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                return dt.astimezone(CAIRO)
+        except ValueError:
+            pass
     m = LONG_DATE_RE.search(text)
     if m:
         s = re.sub(r"\s+", " ", f"{m.group(1)[:3]} {m.group(2)} {m.group(3)} {m.group(4)}").strip()
@@ -681,13 +710,14 @@ def fetch_json(page, url, method="GET"):
 
 def files_from_json(data):
     """/ELearning/GetStudentElearningCourses: كل صف = ملف جوه مادة/أسبوع/نوع"""
-    by_course, order = {}, []
+    by_course, order, seen_ids, seen_rows = {}, [], set(), set()
     for d in data:
         if not isinstance(d, dict) or d.get("FileId") is None:
             continue
         fname = str(d.get("FileName") or "").strip()
         if not fname:
             continue
+        fid = str(d.get("FileId"))
         cname = " - ".join(str(x) for x in (d.get("Code"), d.get("Name")) if x) or "مادة غير معروفة"
         week = d.get("WeekNumber")
         row = [
@@ -696,7 +726,17 @@ def files_from_json(data):
             str(d.get("NameEn") or "").strip(),
             str(d.get("FileSize") or "").strip(),
             str(d.get("FileExtension") or "").strip(),
+            fid,
+            str(d.get("Type") if d.get("Type") is not None else ""),
+            str(d.get("FullPath") or "").strip(),
         ]
+        # نفس الملف ممكن ييجي أكتر من مرة في نفس الرد (نفس الرقم، أو نفس الاسم
+        # في نفس الأسبوع ونفس التوزيع برقم مختلف): بنسيبه مرة واحدة بس
+        sig = (cname, row[0], row[1], row[2])
+        if fid in seen_ids or sig in seen_rows:
+            continue
+        seen_ids.add(fid)
+        seen_rows.add(sig)
         if cname not in by_course:
             by_course[cname] = []
             order.append(cname)
@@ -731,11 +771,36 @@ def results_from_json(data):
 
 def scrape_all():
     sections = {}
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=HEADLESS)
-        context = browser.new_context(locale="ar-EG", timezone_id="Africa/Cairo")
-        page = context.new_page()
+    pw = sync_playwright().start()
+    browser = pw.chromium.launch(headless=HEADLESS)
+    context = browser.new_context(locale="ar-EG", timezone_id="Africa/Cairo")
+    page = context.new_page()
+
+    def download(file_id):
+        """بينزّل ملف من الموقع بنفس كوكيز المتصفح المسجّل. بيرجع bytes أو None"""
         try:
+            r = context.request.get(f"{BASE}/ELearning/DowloadFile?FileId={file_id}", timeout=180000)
+            if not r.ok:
+                print(f"[!] تنزيل الملف {file_id} فشل: HTTP {r.status_code}")
+                return None
+            return r.body()
+        except Exception as e:
+            print(f"[!] تنزيل الملف {file_id}: {e}")
+            return None
+
+    done = {"closed": False}
+
+    def close():
+        """يقفل المتصفح مرة واحدة بس (بيتنادى من مكانين)"""
+        if done["closed"]:
+            return
+        done["closed"] = True
+        try:
+            browser.close()
+        finally:
+            pw.stop()
+
+    try:
             print("[*] تسجيل الدخول...")
             page.goto(BASE, timeout=60000)
             page.wait_for_load_state("networkidle")
@@ -790,9 +855,10 @@ def scrape_all():
                 files = files_from_json(files_data)
                 sections["files"] = dict(
                     courses=files, title="📁 الملفات والمواد",
-                    key_fn=lambda r: f"{r[0]} | أسبوع {r[1] or '-'} | {r[2] or '-'}",
+                    key_fn=lambda r: f"{r[5]} | {r[0]}",
                     val_fn=lambda r: f"{r[2]} | {r[3]}",
                     msg_fn=files_msg,
+                    file_fn=lambda r: {"file_id": r[5], "type": r[6], "url": r[7], "name": r[0]},
                 )
 
             # النتيجة العامة: تقدير جديد = رسالة
@@ -805,9 +871,233 @@ def scrape_all():
                     val_fn=lambda r: r[2] or "--",
                     msg_fn=result_msg,
                 )
+    except Exception:
+        close()
+        raise
+    return sections, download, close
+
+
+# ================= إرسال العنصر الجديد (ومعاه الملف لو موجود) =================
+def safe_filename(name):
+    """اسم ملف آمن للملف المؤقت"""
+    name = os.path.basename(str(name or "file"))
+    name = re.sub(r"[^\w.\-]+", "_", name).strip("._")
+    return name[:120] or "file"
+
+
+def send_item(msg, f, download_file):
+    """بيبعت رسالة عنصر جديد. لو معاه ملف حقيقي على الموقع، بينزّله ويبعته مع الرسالة"""
+    if not f:
+        return send_text(msg)
+    if f.get("type") == "0" and f.get("file_id"):
+        data = download_file(f["file_id"])
+        if not data:
+            return send_text(msg + "\n⚠️ الملف موجود على الموقع بس مقدرتش أنزّله.")
+        if len(data) > TG_MAX_UPLOAD:
+            return send_text(msg + f"\n⚠️ الملف أكبر من {TG_MAX_UPLOAD // (1024 * 1024)} ميجا، مش هينفع يتبعت على تليجرام.")
+        name = safe_filename(f.get("name"))
+        tmp = os.path.join(tempfile.gettempdir(), name)
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            if send_document(tmp, msg, filename=name):
+                return True
         finally:
-            browser.close()
-    return sections
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        return send_text(msg)
+    text = msg
+    if f.get("url"):
+        text += f"\n🔗 {f['url']}"
+    return send_text(text)
+
+
+# ================= أوامر تليجرام =================
+# الريبو عام، فلقطة آخر فحص (أسماء الواجبات والكويزات والحالات) بتتخزن مشفرة
+# في state.json، وبتتفك في الذاكرة بس. المفتاح مشتق من توكن البوت، ومش بيتطبع ولا بيتكتب.
+def _snap_key():
+    return hashlib.sha256(b"dulms-snapshot|" + TELEGRAM_TOKEN.encode()).digest()
+
+
+def _keystream(key, nonce, n):
+    out, i = b"", 0
+    while len(out) < n:
+        out += hmac.new(key, nonce + i.to_bytes(4, "big"), hashlib.sha256).digest()
+        i += 1
+    return out[:n]
+
+
+def encrypt_snapshot(obj):
+    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    key = _snap_key()
+    nonce = os.urandom(16)
+    ct = bytes(a ^ b for a, b in zip(raw, _keystream(key, nonce, len(raw))))
+    tag = hmac.new(key, nonce + ct, hashlib.sha256).digest()[:16]
+    return base64.b64encode(nonce + ct + tag).decode("ascii")
+
+
+def decrypt_snapshot(blob):
+    try:
+        data = base64.b64decode(blob)
+        nonce, ct, tag = data[:16], data[16:-16], data[-16:]
+        key = _snap_key()
+        if not hmac.compare_digest(tag, hmac.new(key, nonce + ct, hashlib.sha256).digest()[:16]):
+            return None
+        raw = bytes(a ^ b for a, b in zip(ct, _keystream(key, nonce, len(ct))))
+        return json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+
+
+def build_snapshot(sections):
+    """لقطة آخر فحص: العناصر (نوع/مادة/اسم/حالة/نص الموعد/الموعد) و HTML أقسام الـ PDF"""
+    snap = {"items": [], "pdf": {}}
+    for name, kind in (("assignments", "assignment"), ("quizzes", "quiz")):
+        s = sections.get(name)
+        if not s or not s["courses"]:
+            continue
+        for c in s["courses"]:
+            for r in c["rows"]:
+                dt = parse_due(r[2]) if r[2] else None
+                snap["items"].append({
+                    "t": kind, "c": c["courseName"], "n": r[0], "s": r[1] or "",
+                    "r": r[2] or "", "d": dt.isoformat() if dt else "",
+                })
+    for name in ("quizzes", "assignments", "grades"):
+        sec = sections.get(name) or {}
+        if sec.get("html"):
+            snap["pdf"][name] = sec["html"]
+    return snap
+
+
+def snapshot_items(snap):
+    if isinstance(snap, dict):
+        return snap.get("items", []) or []
+    return snap or []
+
+
+def due_or_open(it, now):
+    """مستحق أو مفتوح دلوقتي ولسه ماتسلّمش"""
+    row = ["", it["s"], it["r"], ""]
+    if item_status(row) == "submitted":
+        return False
+    if is_closed(row):
+        return False
+    dt = None
+    if it.get("d"):
+        try:
+            dt = datetime.fromisoformat(it["d"])
+        except ValueError:
+            dt = None
+    if opens_later(row):
+        return bool(dt) and dt <= now      # اتفتح خلاص (مش لسه هيفتح)
+    if dt:
+        return dt >= now
+    return "after" in (it["r"] or "").lower()
+
+
+def item_message(it, now):
+    icon = "📝" if it["t"] == "quiz" else "📚"
+    lines = [f"{icon} {it['c']}", it["n"]]
+    if it["s"]:
+        lines.append(f"الحالة: {it['s']}")
+    if it["r"]:
+        lines.append(f"الموعد: {it['r']}")
+    if it.get("d"):
+        try:
+            lines.append(f"⏳ {fmt_remaining(datetime.fromisoformat(it['d']), now)}")
+        except ValueError:
+            pass
+    return "\n".join(lines)
+
+
+def answer_command(cmd, snap, now):
+    """بيرجع رسايل الرد على الأمر: رسالة واحدة لكل عنصر"""
+    if cmd in ("/start", "/help"):
+        return ["الأوامر: /assignments للواجبات اللي لسه ماسلمتهاش، /quizzes للكويزات المستحقة أو المفتوحة، "
+                "و /quizpdf و /assignpdf و /gradepdf لتقرير قسم لوحده."]
+    kind = "assignment" if cmd == "/assignments" else "quiz"
+    items = [i for i in snapshot_items(snap) if i.get("t") == kind and due_or_open(i, now)]
+    if not items:
+        return ["مفيش واجبات مستحقة أو مفتوحة لسه ماسلمتهاش." if kind == "assignment"
+                else "مفيش كويزات مستحقة أو مفتوحة دلوقتي."]
+    items.sort(key=lambda i: i.get("d") or "9999")
+    return [item_message(i, now) for i in items]
+
+
+def send_section_pdf(snap, name):
+    """يرسم تقرير قسم واحد بس ويبعته، من غير ما يلمس تقرير الأسبوع ولا _last_pdf"""
+    html = (snap.get("pdf") or {}).get(name) if isinstance(snap, dict) else None
+    captions = {"quizzes": "📝 تقرير الكويزات", "assignments": "📚 تقرير الواجبات", "grades": "📊 تقرير الدرجات"}
+    if not html:
+        send_text("مش عندي بيانات القسم ده من آخر فحص، جرب تاني بعد دقيقة.")
+        return
+    for path, caption in render_pdfs([{"html": html, "pdf": f"{name}_report.pdf",
+                                       "caption": captions.get(name, "")}]):
+        send_pdf(path, caption)
+
+
+CMDS = ("/assignments", "/quizzes", "/quizpdf", "/assignpdf", "/gradepdf", "/start", "/help")
+PDF_CMDS = {"/quizpdf": "quizzes", "/assignpdf": "assignments", "/gradepdf": "grades"}
+
+
+def tg_get_updates(offset, wait):
+    r = requests.get(
+        f"{TG_API}/getUpdates",
+        params={"offset": offset, "timeout": wait,
+                "allowed_updates": json.dumps(["message"])},
+        timeout=wait + 20,
+    )
+    if not r.ok:
+        print(f"[TG] getUpdates -> {r.status_code}")
+        return []
+    try:
+        return r.json().get("result", []) or []
+    except ValueError:
+        return []
+
+
+def serve_commands(pass_started):
+    """بيفضل سامع لتليجرام لحد آخر الدقيقة (10 ثواني على الأقل)، وبعدين يرجع للوب"""
+    wait = int(min(55, max(10, 60 - (time.time() - pass_started))))
+    state = load_state() or {}
+    offset = state.get("_tg_offset")
+    snap = decrypt_snapshot(state.get("_snap", "")) or {}
+    deadline = time.time() + wait
+    answered = 0
+    while True:
+        left = int(deadline - time.time())
+        if left < 1:
+            break
+        updates = tg_get_updates(offset, min(left, 50))
+        if not updates:
+            break
+        for u in updates:
+            offset = u.get("update_id", 0) + 1
+            msg = u.get("message") or {}
+            if str((msg.get("chat") or {}).get("id", "")) != str(TELEGRAM_CHAT_ID):
+                continue   # مش صاحب الحساب: مش بنرد
+            text = (msg.get("text") or "").strip()
+            if not text.startswith("/"):
+                continue
+            cmd = text.split()[0].split("@")[0].lower()
+            if cmd not in CMDS:
+                cmd = "/help"
+            if cmd in PDF_CMDS:
+                send_section_pdf(snap, PDF_CMDS[cmd])
+                print(f"[cmd] {cmd} -> pdf")
+            else:
+                replies = answer_command(cmd, snap, now_cairo())
+                for reply in replies:
+                    send_text(reply)
+                print(f"[cmd] {cmd} -> {len(replies)}")
+            answered += 1
+        state["_tg_offset"] = offset
+        save_state(state)
+    if answered:
+        print(f"[cmd] رديت على {answered} أمر")
 
 
 # ================= المنطق الرئيسي =================
@@ -824,8 +1114,20 @@ def weekly_pdf_due(state):
 
 
 def run():
-    sections = scrape_all()
+    """بيسحب من الموقع، ينفّذ الفحص، يقفل المتصفح، وبعدين يرد على أوامر تليجرام"""
+    started = time.time()
+    sections, download_file, close_browser = scrape_all()
+    try:
+        _run(sections, download_file, close_browser)
+    finally:
+        close_browser()
+        try:
+            serve_commands(started)
+        except Exception as e:
+            print(f"[!] أوامر تليجرام: {scrub(str(e))}")
 
+
+def _run(sections, download_file, close_browser):
     if not any(s["courses"] for s in sections.values()):
         raise RuntimeError("ما قدرتش أسحب أي بيانات (ممكن الموقع واقف أو تسجيل الدخول فشل)")
 
@@ -839,7 +1141,7 @@ def run():
     new_state["_fails"] = 0
     new_state["_v"] = STATE_VERSION
 
-    item_msgs, changed_lines, reminder_msgs = [], [], []
+    item_msgs, item_files, changed_lines, reminder_msgs = [], [], [], []
     reminders_state = dict(state.get("_reminders", {}))
     now = now_cairo()
     for name, s in sections.items():
@@ -869,10 +1171,14 @@ def run():
         for k in added:
             course, row = rows_by_key[k]
             item_msgs.append(s["msg_fn"](course, row))
+            item_files.append(s["file_fn"](row) if s.get("file_fn") else None)
+            if name in ("quizzes", "assignments"):
+                print(f"[date] {course} | {row[0]} | {row[2]}")
         for k in changed:
             changed_lines.append(f"🔄 {k}\n   بقى: {plain[k]}")
 
     new_state["_reminders"] = reminders_state
+    new_state["_snap"] = encrypt_snapshot(build_snapshot(sections))
     recovered = prev_fails >= FAIL_ALERT_AFTER
     pdf_due = weekly_pdf_due(state)
 
@@ -890,8 +1196,8 @@ def run():
     if not first_run and not migrated:
         if recovered:
             ok = send_text("✅ البوت رجع يشتغل بعد ما كان واقف.") and ok
-        for msg in item_msgs[:MAX_ITEM_MSGS]:
-            ok = send_text(msg) and ok
+        for msg, f in zip(item_msgs[:MAX_ITEM_MSGS], item_files[:MAX_ITEM_MSGS]):
+            ok = send_item(msg, f, download_file) and ok
         if len(item_msgs) > MAX_ITEM_MSGS:
             ok = send_text(f"... وفيه {len(item_msgs) - MAX_ITEM_MSGS} حاجة جديدة كمان، شوف التقرير.") and ok
         if changed_lines:
@@ -913,6 +1219,7 @@ def run():
 
     # 2) تقرير الـ PDF: مرة واحدة في الأسبوع بس (وفي أول تشغيل ولما FORCE_SEND=true)
     if pdf_due or first_run or FORCE_SEND:
+        close_browser()   # بنقفل متصفح السحب قبل ما نفتح واحد تاني للـ PDF
         pdf_sections = [s for s in sections.values() if s["courses"] and s.get("report")]
         pdfs = render_pdfs(pdf_sections)
         pdf_ok = True
