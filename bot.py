@@ -12,6 +12,7 @@ import mimetypes
 import requests
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+from urllib.parse import urljoin
 from playwright.sync_api import sync_playwright
 
 
@@ -51,10 +52,12 @@ TG_MAX_UPLOAD = 45 * 1024 * 1024   # أقصى حجم ملف البوت يبعت�
 BASE = "https://dulms.deltauniv.edu.eg"
 STATE_FILE = "state.json"
 FAIL_ALERT_AFTER = 3        # يبعتلك تنبيه خطأ بعد 3 فشلات متتالية بس
-STATE_VERSION = 4           # نسخة التشفير: اتغيرت لما بقى مفتاح الملف برقمه وبنمنع تكرار نفس الملف
+STATE_VERSION = 5           # نسخة التشفير: اتغيرت لما مفتاح الملف بقى بالاسم والحجم بدل رقمه (نفس الملف كان بييجي برقم جديد كل أسبوع)
 OPEN_NOTICE = 2 * 3600      # واجب لسه مفتحش: تنبيه واحد قبل الفتح بساعتين، من غير كلام عن التسليم
 PDF_EVERY_DAYS = 7          # تقرير الـ PDF مرة واحدة في الأسبوع
 MAX_ITEM_MSGS = 40          # أقصى عدد رسايل "عنصر جديد" في الفحص الواحد
+EXACT_DUE_WINDOW = 96 * 3600   # بنجيب الموعد المظبوط من صفحة الواجب لو فاضل عليه أقل من 4 أيام
+MAX_EXACT_LOOKUPS = 8         # أقصى عدد صفحات واجب بنفتحها في الفحص الواحد
 MAX_REMINDER_MSGS = 30      # أقصى عدد رسايل تذكير مواعيد في الفحص الواحد (رسالة واحدة لكل عنصر في الفحص)
 # سلم التذكيرات: قبل الموعد بيوم، وبعدين 12 ساعة، وبعدين كل ما الوقت يقل للنص.
 # بيشتغل للواجب على وقت القفل، وللكويز على وقت الفتح، وكمان على وقت القفل
@@ -320,7 +323,10 @@ def anchored_window(text, reminders_state, hk, now):
         return (dt, dt) if dt else None
     prec = rel_precision(text)
     t = now.timestamp()
-    lo, hi = t + rel, t + rel + prec
+    # البوابة بتقرّب لفوق: "0 days, 1 hours" معناها فاضل ساعة أو أقل (مش ساعة بالظبط).
+    # فالنافذة [rel - prec, rel]، والموعد الحقيقي جوّاها. التذكيرات بتمشي على أول
+    # النافذة (مبكر شوية) مش على آخرها (متأخر)، علشان ماتفوتش الموعد أبداً.
+    lo, hi = t + max(rel - prec, 0), t + rel
     ak = hk + "#a"
     old = reminders_state.get(ak)
     if old and len(old) == 2:
@@ -362,6 +368,63 @@ def fmt_remaining(dt, now):
         parts.append(_unit(minutes, "دقيقة", "دقيقتين", "دقايق") if minutes else "أقل من دقيقة")
     text = " و ".join(parts[:2])
     return f"فات من {text}" if past else f"باقي {text}"
+
+
+MONTHS_AR = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
+             "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
+
+
+def fmt_clock(dt):
+    """الساعة بالمصري: 11:00 م"""
+    h = dt.hour % 12 or 12
+    return f"{h}:{dt.minute:02d} {'ص' if dt.hour < 12 else 'م'}"
+
+
+def row_due(row):
+    """النص اللي بنحسب منه الموعد: التاريخ المظبوط اللي جبناه من صفحة الواجب،
+    وإلا نص البوابة (اللي في الواجبات بيكون بالساعات بس)."""
+    ex = row[5] if len(row) > 5 else ""
+    return ex or (row[2] or "")
+
+
+def due_label(row):
+    """سطر "الموعد" المعروض. بيرجع '' لو البوابة كتبت وقت نسبي بس،
+    لأن سطر العدّاد تحتيه بيقول نفس الكلام بالمصري أوضح."""
+    ex = row[5] if len(row) > 5 else ""
+    if ex:
+        try:
+            dt = datetime.fromisoformat(ex)
+            return f"{dt.day} {MONTHS_AR[dt.month - 1]}، {fmt_clock(dt)}"
+        except ValueError:
+            pass
+    raw = row[2] or ""
+    if parse_relative(raw) is not None:
+        return ""
+    return raw
+
+
+def exact_due_from_page(ctx, href):
+    """بيفتح صفحة الواجب نفسه ويقرا DUE DATE بالتاريخ والوقت المظبوط.
+    بيرجع ISO أو '' لو مالقهاش."""
+    pg = None
+    try:
+        pg = ctx.new_page()
+        pg.goto(urljoin(BASE, href), timeout=45000, wait_until="domcontentloaded")
+        txt = pg.inner_text("body", timeout=20000)
+    except Exception as e:
+        print(f"[!] صفحة الموعد {href}: {e}")
+        return ""
+    finally:
+        if pg is not None:
+            try:
+                pg.close()
+            except Exception:
+                pass
+    m = re.search(r"DUE\s*DATE\s*:?\s*(.{0,60})", txt or "", re.I | re.S)
+    if not m:
+        return ""
+    dt = parse_due(m.group(1))
+    return dt.isoformat() if dt else ""
 
 
 # ================= تصميم الـ PDF =================
@@ -495,14 +558,22 @@ def reminder_msg(kind, course, row, dt, now):
     if opens_later(row):
         # لسه مفتحش: كلام عن الفتح بس، من غير أي كلام عن التسليم
         lines = [f"🔔 {kind} في مادة {course} هيفتح قريب", f"{icon} {row[0]}"]
-        if row[2]:
-            lines.append(f"الموعد: {row[2]}")
+        lab = due_label(row)
+        if lab:
+            lines.append(f"الموعد: {lab}")
         lines.append(f"⏳ هيفتح بعد {fmt_remaining(dt, now).replace('باقي ', '', 1)}")
         return "\n".join(lines)
     lines = [f"⏰ {kind} في مادة {course} هيقفل قريب", f"{icon} {row[0]}"]
-    if row[2]:
-        lines.append(f"الموعد: {row[2]}")
-    lines.append(f"⏳ {fmt_remaining(dt, now)} على القفل")
+    lab = due_label(row)
+    if lab:
+        lines.append(f"الموعد: {lab}")
+    ex = row[5] if len(row) > 5 else ""
+    rel = parse_relative(row[2] or "")
+    if not ex and rel is not None and rel_precision(row[2]) > 60:
+        # مفيش تاريخ مظبوط: بنقول النافذة زي ما هي بدل وقت وهمي بالدقيقة
+        lines.append(f"⏳ بيقفل خلال {fmt_remaining(now + timedelta(seconds=rel), now).replace('باقي ', '')} أو أقل")
+    else:
+        lines.append(f"⏳ {fmt_remaining(dt, now)} على القفل")
     if item_status(row) == "in_progress":
         lines.append("📌 عندك محاولة شغالة، سلّمها قبل ما يقفل")
     elif kind == "كويز":
@@ -526,7 +597,7 @@ def due_reminder(section, key, kind, course, row, reminders_state, now):
         return []
     # مرحلة "هيفتح" ليها سجل منفصل، علشان السلم يبدأ من أول لما يفتح
     hk = _h(f"{section} | {key}" + (" | open" if not_open else ""))
-    win = anchored_window(row[2], reminders_state, hk, now)
+    win = anchored_window(row_due(row), reminders_state, hk, now)
     if not win:
         return []    # التاريخ مش مفهوم: منقدرش نحسب موعد، فمنبعتش تذكير
     dt_lo, dt_hi = win
@@ -567,7 +638,7 @@ def due_reminder(section, key, kind, course, row, reminders_state, now):
 # ================= رسايل العناصر الجديدة =================
 def due_line(row):
     """سطر الوقت في رسالة عنصر جديد، بكلام مطابق لحالته (فتح / قفل / قفل خلاص)"""
-    dt = parse_due(row[2])
+    dt = parse_due(row_due(row))
     if not dt:
         return ""
     if opens_later(row):
@@ -582,8 +653,9 @@ def quiz_msg(course, row):
     lines = [f"🆕 كويز جديد في مادة {course}", f"📝 {row[0]}"]
     if row[1]:
         lines.append(f"الحالة: {row[1]}")
-    if row[2]:
-        lines.append(f"الموعد: {row[2]}")
+    lab = due_label(row)
+    if lab:
+        lines.append(f"الموعد: {lab}")
     line = due_line(row)
     if line:
         lines.append(line)
@@ -599,8 +671,9 @@ def assignment_msg(course, row):
     lines = [f"🆕 واجب جديد في مادة {course}", f"📚 {row[0]}"]
     if row[1]:
         lines.append(f"الحالة: {row[1]}")
-    if row[2]:
-        lines.append(f"الموعد: {row[2]}")
+    lab = due_label(row)
+    if lab:
+        lines.append(f"الموعد: {lab}")
     line = due_line(row)
     if line:
         lines.append(line)
@@ -680,7 +753,8 @@ def items_js(item_sel, item_name_sel, default_name, default_grade, date_sel):
                 q.querySelector('{item_name_sel}')?.innerText.trim() || '{default_name}',
                 q.querySelector('.submit-status')?.innerText.trim() || '',
                 q.querySelector('{date_sel}')?.innerText.trim() || '',
-                q.querySelector('.graded-status')?.innerText.trim() || '{default_grade}'
+                q.querySelector('.graded-status')?.innerText.trim() || '{default_grade}',
+                q.querySelector('a')?.getAttribute('href') || ''
             ]);
         }});
         courses.push({{courseName: nameEl.textContent.trim(), rows}});
@@ -726,6 +800,28 @@ def fetch_json(page, url, method="GET"):
     return data
 
 
+def file_sig(name, size, fid=""):
+    """مفتاح الملف: الاسم + الحجم، من غير مسافات زيادة، والاسم من غير حساسية لحالة الحروف.
+    البوابة بتدي رقم FileId جديد لنفس الملف في كل أسبوع، فالاسم والحجم هما اللي
+    بيثبتوا إنه هو هو. لو الحجم مش موجود مش بنخمّن: بنرجع لرقم الملف (زي الأول)."""
+    n = " ".join(str(name or "").split()).casefold()
+    sz = " ".join(str(size or "").split()).casefold()
+    if not sz:
+        return f"{n} | id:{str(fid or '').strip()}"
+    return f"{n} | {sz}"
+
+
+def files_key(r):
+    """مفتاح قسم الملفات: الاسم + الحجم (مش رقم الملف ومش الأسبوع)"""
+    return file_sig(r[0], r[3], r[5])
+
+
+def files_val(r):
+    """قيمة المقارنة للملف: الحجم بس. الحجم أصلاً جوه المفتاح، فالقيمة مش بتتغير
+    مع الأسبوع، وده اللي بيمنع إن نفس الملف يتحسب جديد أو "اتغير" كل أسبوع"""
+    return str(r[3] or "").strip()
+
+
 def files_from_json(data):
     """/ELearning/GetStudentElearningCourses: كل صف = ملف جوه مادة/أسبوع/نوع"""
     by_course, order, seen_ids, seen_rows = {}, [], set(), set()
@@ -749,8 +845,8 @@ def files_from_json(data):
             str(d.get("FullPath") or "").strip(),
         ]
         # نفس الملف ممكن ييجي أكتر من مرة في نفس الرد (نفس الرقم، أو نفس الاسم
-        # في نفس الأسبوع ونفس التوزيع برقم مختلف): بنسيبه مرة واحدة بس
-        sig = (cname, row[0], row[1], row[2])
+        # والحجم برقم مختلف): بنسيبه مرة واحدة بس
+        sig = (cname, file_sig(fname, row[3], fid))
         if fid in seen_ids or sig in seen_rows:
             continue
         seen_ids.add(fid)
@@ -857,6 +953,29 @@ def scrape_all():
             # الواجبات
             open_page(page, "/Assignment/AssignmentStudentList", ".assignment-item")
             assigns = page.evaluate(items_js(".assignment-item", ".assign-name", "Assignment", "Not Graded", ".assign-status"))
+            # قايمة الواجبات بتكتب الوقت المتبقي بالساعات بس ("0 days, 1 hours")، فالموعد
+            # كان يطلع متأخر لحد ساعة. صفحة الواجب نفسه فيها DUE DATE بالتاريخ والوقت،
+            # فبنجيبها للمواعيد القريبة بس (مش لكل واجب، علشان ميتأخرش).
+            lookups = 0
+            for c in assigns or []:
+                for row in c.get("rows") or []:
+                    while len(row) < 6:
+                        row.append("")
+                    href = row[4]
+                    rel = parse_relative(row[2] or "")
+                    if not href or rel is None or rel > EXACT_DUE_WINDOW:
+                        continue
+                    if lookups >= MAX_EXACT_LOOKUPS:
+                        break
+                    if item_status(row) == "submitted":
+                        continue
+                    lookups += 1
+                    try:
+                        row[5] = exact_due_from_page(context, href)
+                    except Exception as e:
+                        print(f"[!] الموعد المظبوط {row[0]}: {e}")
+                    if row[5]:
+                        print(f"[due] {row[0]} -> {row[5]}")
             sections["assignments"] = dict(
                 courses=assigns, title="📚 الواجبات", caption="📚 تقرير الواجبات الأسبوعي", pdf="assignments_report.pdf", report=True,
                 html=build_html("📚 تقرير الواجبات", assigns,
@@ -873,8 +992,8 @@ def scrape_all():
                 files = files_from_json(files_data)
                 sections["files"] = dict(
                     courses=files, title="📁 الملفات والمواد",
-                    key_fn=lambda r: f"{r[5]} | {r[0]}",
-                    val_fn=lambda r: f"{r[2]} | {r[3]}",
+                    key_fn=files_key,
+                    val_fn=files_val,
                     msg_fn=files_msg,
                     file_fn=lambda r: {"file_id": r[5], "type": r[6], "url": r[7], "name": r[0]},
                 )
@@ -978,7 +1097,7 @@ def build_snapshot(sections):
             continue
         for c in s["courses"]:
             for r in c["rows"]:
-                dt = parse_due(r[2]) if r[2] else None
+                dt = parse_due(row_due(r)) if row_due(r) else None
                 snap["items"].append({
                     "t": kind, "c": c["courseName"], "n": r[0], "s": r[1] or "",
                     "r": r[2] or "", "d": dt.isoformat() if dt else "",
@@ -1288,5 +1407,6 @@ if __name__ == "__main__":
         # في التشغيل اليدوي بنظهر الفشل بالأحمر، وفي الأوتوماتيك لأ (علشان GitHub ميبعتش إيميلات كل دقيقة)
         if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
             raise SystemExit(1)
+
 
 
