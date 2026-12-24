@@ -156,8 +156,11 @@ def load_state():
         try:
             with open(STATE_FILE, encoding="utf-8") as f:
                 return json.load(f)
-        except Exception:
-            return None
+        except FileNotFoundError:
+            return None                      # مفيش ملف خالص: أول تشغيل فعلي
+        except Exception as e:
+            print(f"[!] state.json موجود بس مش مقروء: {e}")
+            return {"_corrupt": True}        # ملف بايظ (تعارض git مثلاً): مش أول تشغيل
 
 
 def save_state(state):
@@ -1278,10 +1281,13 @@ def _run(sections, download_file, close_browser):
         raise RuntimeError("ما قدرتش أسحب أي بيانات (ممكن الموقع واقف أو تسجيل الدخول فشل)")
 
     state = load_state() or {}
-    first_run = not any(name in state for name in sections)
+    corrupt = bool(state.pop("_corrupt", False))
+    welcome_key = f"_welcome_{TELEGRAM_CHAT_ID}"
+    first_run = (not corrupt and welcome_key not in state
+                 and not any(name in state for name in sections))
     # نسخة الحالة اتغيرت (ضفنا الملفات والنتيجة): الأساس القديم مش هيتقارن صح،
     # فبنحدّث الأساس بهدوء من غير رسايل "جديد" لكل حاجة قديمة
-    migrated = not first_run and state.get("_v") != STATE_VERSION
+    migrated = not first_run and not corrupt and state.get("_v") != STATE_VERSION
     prev_fails = state.get("_fails", 0)
     new_state = dict(state)
     new_state["_fails"] = 0
@@ -1359,6 +1365,7 @@ def _run(sections, download_file, close_browser):
     if first_run:
         ok = send_text("👋 أهلاً يا أنس! البوت اشتغل على تليجرام لأول مرة، وسجّل بياناتك الحالية كأساس. "
                        "من النهاردة هبعتلك كل حاجة جديدة في رسالة لوحدها، والتقرير الكامل مرة في الأسبوع.") and ok
+        new_state[welcome_key] = now_cairo().isoformat()   # مرة واحدة لكل chat id، وبتتخزن في state.json
     elif migrated:
         ok = send_text("🔄 البوت اتحدّث. سجّلت اللي عندك دلوقتي كأساس من غير رسايل قديمة، "
                        "ومن هنا ورايح هيوصلك الجديد بس.") and ok
