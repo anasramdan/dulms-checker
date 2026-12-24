@@ -60,6 +60,10 @@ jobs:
           FORCE="$FIRST_FORCE_SEND"
           while true; do
             PASS_START=$(date +%s)
+            # الأساس لازم يكون سليم قبل الفحص: لو الملف اتلخبط (تعارض git مثلاً) رجّعه من الفرع
+            git fetch -q origin || true
+            python -c "import json;json.load(open('state.json'))" 2>/dev/null \
+              || git checkout -q "origin/${{ github.ref_name }}" -- state.json || true
             # الفحص الواحد ميزيدش عن 8 دقايق. الفشل مش بيوقف اللوب (bot.py بيعد الفشلات ويبعت التنبيه بنفسه)
             FORCE_SEND="$FORCE" timeout 8m python bot.py || echo "pass failed or timed out"
             FORCE=false
@@ -68,7 +72,13 @@ jobs:
             git add state.json || true
             if ! git diff --staged --quiet; then
               git commit -m "update state"
-              git push || { git pull --rebase && git push; } || echo "push failed, will retry next pass"
+              if ! git push; then
+                # مفيش rebase على state.json: بيعمل تعارض ويسيب علامات جوا الملف
+                cp state.json /tmp/state.keep
+                git fetch -q origin && git reset --hard -q "origin/${{ github.ref_name }}"
+                cp /tmp/state.keep state.json
+                echo "push rejected: state kept locally, retry next pass"
+              fi
             fi
 
             NOW=$(date +%s)
@@ -85,7 +95,8 @@ jobs:
           git config user.name "dulms-bot"
           git config user.email "bot@users.noreply.github.com"
           git add state.json || true
-          git diff --staged --quiet || (git commit -m "update state" && (git push || (git pull --rebase && git push)))
+          git diff --staged --quiet || git commit -m "update state"
+          git push || echo "final push rejected (non-fast-forward), state not saved"
 
       - name: Start the next run
         if: ${{ !cancelled() }}
